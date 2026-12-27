@@ -18,18 +18,36 @@ const FIELDS = {
 const STATUTS = ["nouveau", "en cours", "réglé"];
 const MAX_LEN = 1500;
 
-// Pièce d'identité (formulaire expéditeur) : fichier PDF uniquement, 5 Mo max après décodage.
-// Stockée à part (clé « piece:<id> »), lisible seulement via l'action admin « piece », effacée au plus tard au bout de 30 jours.
+// Pièce d'identité (formulaire expéditeur) : un fichier PDF, OU 1 à 2 photos (recto, verso) en JPEG ; 5 Mo max au total.
+// Le navigateur réenregistre toute photo (PNG, WebP, HEIC lisible…) en JPEG sans métadonnées : le serveur n'accepte que ce JPEG.
+// Le format déclaré doit correspondre à la signature réelle du fichier. Stockée à part (clé « piece:<id> ») : la chaîne
+// « data:application/pdf;… » pour un PDF, ou {"images":[data URL, …]} pour des photos ; lisible seulement via l'action admin
+// « piece », effacée au plus tard au bout de 30 jours.
 const PIECE_MAX = 5 * 1024 * 1024;
 const PIECE_TTL = 30 * 24 * 3600; // 30 jours max ; effacée dès que la demande passe à « réglé »
-function lirePiece(v) {
-  const m = /^data:application\/pdf;base64,([A-Za-z0-9+/=]+)$/.exec(String(v || ""));
+const SIGNATURES = {
+  "application/pdf": (b) => b.slice(0, 5) === "%PDF-",
+  "image/jpeg": (b) => b.charCodeAt(0) === 0xff && b.charCodeAt(1) === 0xd8 && b.charCodeAt(2) === 0xff,
+};
+const B64_MAX = Math.ceil(PIECE_MAX / 3) * 4 + 4; // taille maximale en base64, contrôlée AVANT tout décodage
+function lireFichier(v) {
+  const t = String(v || "");
+  if (t.length > B64_MAX + 40) return null;
+  const m = /^data:(application\/pdf|image\/jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(t);
   if (!m) return null;
   let bin;
-  try { bin = atob(m[1]); } catch { return null; }
-  if (bin.length < 100 || bin.length > PIECE_MAX) return null;
-  if (bin.slice(0, 5) !== "%PDF-") return null; // signature PDF
-  return "data:application/pdf;base64," + m[1];
+  try { bin = atob(m[2]); } catch { return null; }
+  if (bin.length < 100 || !SIGNATURES[m[1]](bin)) return null;
+  return { type: m[1], taille: bin.length, url: "data:" + m[1] + ";base64," + m[2] };
+}
+function lirePiece(v) {
+  const liste = Array.isArray(v) ? v : [v];
+  if (!liste.length || liste.length > 2 || liste.reduce((n, x) => n + String(x || "").length, 0) > B64_MAX + 80) return null;
+  const f = liste.map(lireFichier);
+  if (f.some((x) => !x) || f.reduce((n, x) => n + x.taille, 0) > PIECE_MAX) return null;
+  if (f.length === 1 && f[0].type === "application/pdf") return f[0].url;
+  if (f.some((x) => x.type === "application/pdf")) return null; // pas de mélange PDF + photo
+  return JSON.stringify({ images: f.map((x) => x.url) });
 }
 
 
@@ -152,7 +170,7 @@ export async function onRequestPost(context) {
   let piece = null;
   if (cat === "expediteur") {
     piece = lirePiece(b.piece);
-    if (!piece) return json({ ok: false, error: "Pièce d'identité manquante ou invalide (PDF, 5 Mo max)." }, 400);
+    if (!piece) return json({ ok: false, error: "Pièce d'identité manquante ou invalide (un PDF, ou 1 à 2 photos ; 5 Mo max)." }, 400);
     data.piece = "oui";
   }
 
